@@ -1,0 +1,29 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Data, checkpoints, logs
+checkpoints/
+outputs/
+runs/
+data/raw/
+data/generated/
+*.safetensors
+*.pt
+*.ckpt
+*.parquet
+*.jsonl
+*.tar.gz
+
+# Env / IDE
+.env
+.colab_session.json
+.DS_Store
+.vscode/
+.idea/
