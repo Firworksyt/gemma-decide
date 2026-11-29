@@ -187,3 +187,74 @@ A living record of design decisions, hypotheses, sanity checks, datasets, traini
   - `typed_decisions` per-type (`2,000` unseen Qs): `choice = 67.5%`, `noul = 60.3%`, `score = 60.3%` (`MAE = 0.433`, `Spearman = 0.810` — matching 31B's `0.812`!).
   - **Key takeaway:** At scale (`n=400`), ECE drops to **`0.029–0.059`** on classification/scoring and **`0.109–0.171`** on 100% unseen OOD tasks, enabling clean System-1 -> System-2 escalation (`banking77` 95.5% acc @ 67% cov; `mnli` 93.8% @ 81% cov; unseen `typed_decisions` 76.7% @ 50% cov and 81.0% @ 33% cov — all in `30–56 ms` on a single 4090).
 - **Status:** **PASSED.**
+
+### EXP-005: Frozen Backbone Ablation — `Gemma 4 26B-A4B` Frozen + `DecisionHead`-Only (Colab G4 96 GB)
+- **Date:** 2026-11-28
+- **Goal:** Test whether architectural adaptation alone (attaching a 2-layer bidirectional `DecisionHead` on top of a **100% frozen** `google/gemma-4-26B-A4B-it` backbone, zero LoRA) is sufficient for a strong System 1 decision model, or whether backbone LoRA is essential for tree-masked `<mask>` routing and option-order invariance.
+- **Setup (`scripts/colab_train_26b_head.py`, NVIDIA RTX PRO 6000 Blackwell 96 GB):**
+  - `freeze_backbone=True` (`0.00M` backbone params, `132.30M` `DecisionHead` params at `hidden_size=2816, ffn_dim=3840`), `epochs=2`, `grad_accum=16`, `head_lr=5e-4`, `train=20,997` / `val=1,000` bundles (`86,466` Qs).
+  - Speed & VRAM: `~10.5–12.0 it/s`, `53.7 / 97.9 GB` VRAM, total training time **`69.4 min`**.
+- **Validation Progression (`n=1,000` bundles):**
+  - Epoch 1: `val_loss = 0.9484 | val_acc = 68.68%` *(early `5e-4` LR spike on 2816-dim head before cosine decay recovered)*
+  - Epoch 2: `val_loss = 0.8382 | val_acc = 73.73%` *(vs. E2B LoRA `0.4946 / 85.59%`)*
+- **Benchmark Results (`n<=100/bench`, `runs/eval_26b_head_v1/eval_26b_head_epoch_2_100.json`, eager `bf16`):**
+  - `mmstar` *(unseen vision)*: **`55.0%`** (`+6.7%` over E2B LoRA!), ECE `0.211`, flip **`50.0%`**, p50 `119.1 ms`
+  - `mmlu_pro` *(unseen 10-way, 0-CoT)*: **`45.0%`** (`+8.0%` over E2B LoRA!), ECE `0.263`, flip **`62.5%`**, p50 `72.0 ms`
+  - `typed_decisions` *(500 Qs)*: `37.2%` (`choice 38.5%`, `noul 58.0%`, `score 25.5%`, Spearman `0.157`, MAE `0.980`), ECE `0.237`, flip **`65.0%`**
+  - `sst2`: `86.0%` (ECE `0.128`) | `sst5`: `44.0%` (`ρ=0.755`) | `mnli`: `63.0%` (flip **`40.0%`**) | `banking77`: `63.0%` (flip **`37.5%`**)
+- **Key Takeaway:** Even completely frozen, `26B-A4B`'s raw vision and world-knowledge representations beat E2B LoRA on `mmstar` (`55%`) and `mmlu_pro` (`45%`), **but** freezing the causal backbone leaves massive option-order flip rates (`37.5–65.0%`), broken ordinal scoring (`0.157` Spearman on `typed_decisions`), and poor calibration (`ECE 0.11–0.26`) because the causal layers have never learned to route attention from `<mask>` option placeholders. **Backbone LoRA is essential.**
+- **Status:** **PASSED (ablation complete).**
+
+### EXP-006: `Gemma Decide 26B-A4B v1` — Full LoRA + `DecisionHead` & Full `n<=400` Evaluation (Colab G4 96 GB)
+- **Date:** 2026-11-29
+- **Goal:** Adapt BOTH `google/gemma-4-26B-A4B-it` (language attention + shared dense MLP LoRA `r=32, alpha=64`, vision encoder LoRA, unfrozen `embed_vision`) AND the 2-layer `DecisionHead` with tuned 2816-dim learning rates, export & verify a standalone merged `bf16` checkpoint, benchmark across all 4,400 questions (`n<=400/bench`), and stage on private HuggingFace (`Firworks/gemma-decide-26b-a4b-v1`).
+- **Setup (`scripts/colab_train_26b_lora.py`, NVIDIA RTX PRO 6000 Blackwell 96 GB):**
+  - Trainable params: **`194.82M`** (`62.52M` language/vision LoRA + `embed_vision`, `132.30M` `DecisionHead`), `lora_lr=8e-5`, `head_lr=2e-4`, `warmup_ratio=0.06`, `grad_checkpointing=True`, `epochs=2`, `grad_accum=16`.
+  - Speed & VRAM: `~2.2–2.6 it/s`, `56.2 / 97.9 GB` VRAM, total training time **`326.5 min`** (`5.44 hr`).
+- **Validation Progression (`n=1,000` bundles):**
+  - Epoch 1: `val_loss = 0.4297 | val_acc = 89.26%`
+  - Epoch 2: **`val_loss = 0.3323 | val_acc = 90.10%`** *(+16.4 pts over frozen 26B-A4B, +4.5 pts over E2B LoRA!)*
+- **Standalone Merge Verification (`scripts/colab_merge_eval_upload.py`, `51.91 GB`, uploaded to private `Firworks/gemma-decide-26b-a4b-v1` in `60.5s`):**
+  - `verify[0]` (text multi-Q): `max_prob_diff = 0.04586`; `verify[1]` (multimodal image): `max_prob_diff = 0.00001`.
+- **Full `n<=400` Benchmark Results (`runs/eval_26b_lora_v1/eval_26b_v1_merged_400.json`, 4,400 Qs, eager `bf16` on G4):**
+
+| Benchmark | Q's | Acc | ECE ↓ | Brier ↓ | NLL ↓ | Spearman / MAE | p50 ms (eager) | @0.80 Conf (Acc / Cov) | @0.90 Conf (Acc / Cov) | Flip (60Q) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`typed_decisions`** *(unseen)* | 2,000 | **69.1%** | 0.153 | 0.248 | 1.490 | **0.853** / 0.428 | 91.9 | **78.3%** (67% cov) | **81.8%** (53% cov) | 15.0% |
+| **`sst2`** *(binary `noul`)* | 400 | **97.0%** | **0.019** | **0.039** | 0.067 | — | 63.0 | **99.5%** (94% cov) | **99.7%** (91% cov) | — |
+| **`sst5`** *(5-pt `score`)* | 400 | **65.3%** | 0.075 | **0.497** | 0.837 | **0.888** / **0.462** | 65.1 | **87.1%** (8% cov) | — | — |
+| **`mnli`** *(3-way NLI)* | 400 | **91.0%** | **0.028** | **0.145** | 0.271 | — | 68.0 | **94.3%** (88% cov) | **95.9%** (79% cov) | **3.3%** |
+| **`mmstar`** *(unseen vision)* | 400 | **66.3%** | **0.118** | **0.466** | 0.853 | — | 116.1 | **82.5%** (53% cov) | **86.7%** (41% cov) | 18.3% |
+| **`banking77`** *(77-way)* | 400 | **84.5%** | **0.037** | **0.233** | 0.532 | — | 108.6 | **95.2%** (68% cov) | **97.2%** (55% cov) | **3.3%** |
+| **`mmlu_pro`** *(unseen 10-way)* | 400 | **59.0%** | **0.057** | **0.523** | 1.211 | — | 68.4 | **93.4%** (31% cov) | **94.3%** (22% cov) | 40.0% |
+
+  - `typed_decisions` per-type (`2,000` unseen Qs): `choice = 69.5%`, `noul = 77.5%`, `score = 62.5%` (`Spearman = 0.853` — beating the 31B teacher's `0.812`!).
+  - **Key takeaway:** Adapting both backbone and head unlocked massive gains across every single benchmark (`+22.0 pts` on 0-CoT `mmlu_pro` with `0.057` ECE and `93.4%` acc @ 0.80 conf; `+18.0 pts` on unseen `mmstar` vision; `+6.6 pts` on unseen `typed_decisions`; `97.0%` `sst2` / `0.019` ECE; `91.0%` `mnli` / `3.3%` flip) while remaining single-pass non-autoregressive.
+- **Status:** **PASSED.**
+
+### EXP-007: `Gemma Decide E4B v1` — Full LoRA + `DecisionHead` & Full `n<=400` Evaluation (Colab G4 96 GB)
+- **Date:** 2026-11-29
+- **Goal:** Train the mid-tier `google/gemma-4-E4B-it` variant (`16.14 GB` merged `bf16`, fits on a single 24 GB RTX 4090/3090), verify standalone merged export, benchmark across all 4,400 questions (`n<=400/bench`), and stage on private HuggingFace (`Firworks/gemma-decide-e4b-v1`).
+- **Setup (`scripts/colab_train_e4b_lora.py`, NVIDIA RTX PRO 6000 Blackwell 96 GB):**
+  - Trainable params: **`199.11M`** (`88.34M` language + PLE + vision LoRA + `embed_vision`, `110.77M` `DecisionHead`), `lora_lr=1e-4`, `head_lr=3e-4`, `grad_checkpointing=False` (`42.2 / 97.9 GB` VRAM), `epochs=2`, `grad_accum=16`.
+  - Speed & duration: `~5.8–6.4 it/s`, total training time **`131.1 min`** (`2.19 hr`).
+- **Validation Progression (`n=1,000` bundles):**
+  - Epoch 1: `val_loss = 0.4931 | val_acc = 86.37%`
+  - Epoch 2: **`val_loss = 0.4315 | val_acc = 87.40%`**
+- **Standalone Merge Verification (`scripts/colab_merge_eval_upload.py`, `16.14 GB`, uploaded to private `Firworks/gemma-decide-e4b-v1` in `110.0s`):**
+  - `verify[0]` (text multi-Q): `max_prob_diff = 0.00641`; `verify[1]` (multimodal image): `max_prob_diff = 0.00006`.
+- **Full `n<=400` Benchmark Results (`runs/eval_e4b_lora_v1/eval_e4b_v1_merged_400.json`, 4,400 Qs, eager `bf16` on G4):**
+
+| Benchmark | Q's | Acc | ECE ↓ | Brier ↓ | NLL ↓ | Spearman / MAE | p50 ms (eager) | @0.80 Conf (Acc / Cov) | @0.90 Conf (Acc / Cov) | Flip (60Q) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`typed_decisions`** *(unseen)* | 2,000 | **69.1%** | **0.100** | **0.198** | **1.216** | 0.807 / **0.410** | **37.9** | **82.2%** (56% cov) | **88.1%** (35% cov) | **8.3%** |
+| **`sst2`** *(binary `noul`)* | 400 | **96.3%** | **0.023** | **0.049** | 0.090 | — | **24.5** | **98.9%** (95% cov) | **98.9%** (91% cov) | — |
+| **`sst5`** *(5-pt `score`)* | 400 | **62.5%** | **0.045** | 0.501 | 0.876 | **0.882** / 0.470 | **24.4** | 75.0% (13% cov) | 50.0% (0.5% cov) | — |
+| **`mnli`** *(3-way NLI)* | 400 | **87.8%** | **0.036** | 0.177 | 0.313 | — | **24.5** | **93.3%** (82% cov) | **97.2%** (71% cov) | **0.0%** |
+| **`mmstar`** *(unseen vision)* | 400 | **54.8%** | 0.153 | 0.591 | 1.089 | — | **45.0** | **74.2%** (40% cov) | **84.1%** (27% cov) | **10.0%** |
+| **`banking77`** *(77-way)* | 400 | **83.3%** | 0.050 | 0.243 | 0.552 | — | **54.5** | **93.6%** (74% cov) | **97.1%** (61% cov) | 10.0% |
+| **`mmlu_pro`** *(unseen 10-way)* | 400 | **46.5%** | 0.112 | 0.653 | 1.600 | — | **24.8** | **87.2%** (29% cov) | **93.1%** (22% cov) | 55.0% |
+
+  - `typed_decisions` per-type (`2,000` unseen Qs): `choice = 68.3%`, `noul = 76.2%`, `score = 64.3%` (`MAE = 0.410`, `ECE = 0.100`, `Brier = 0.198`).
+  - **Key takeaway:** `Gemma Decide E4B v1` is an exceptional single-24GB-GPU sweet spot (`16.14 GB` `bf16`), matching `26B-A4B` on unseen `typed_decisions` (`69.05%` vs `69.10%`) with even tighter calibration (`0.100` ECE, `0.198` Brier, `88.1%` acc @ 0.90 conf), `0.0%` MNLI option-order flip rate, `+6.5 pts` on `mmstar`, and `+9.5 pts` on `mmlu_pro` over E2B — in `24–45 ms` eager!
+- **Status:** **PASSED.**

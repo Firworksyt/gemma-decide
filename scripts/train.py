@@ -36,6 +36,7 @@ def main() -> None:
     parser.add_argument("--max-seq-tokens", type=int, default=2048)
     parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument("--no-vision-lora", action="store_true")
+    parser.add_argument("--freeze-backbone", action="store_true", help="Freeze entire backbone and train DecisionHead only.")
     parser.add_argument("--no-grad-checkpoint", action="store_true")
     parser.add_argument("--prefetch-workers", type=int, default=4)
     parser.add_argument("--local-files-only", action="store_true")
@@ -58,6 +59,7 @@ def main() -> None:
         head_lr=args.head_lr,
         max_seq_tokens=args.max_seq_tokens,
         train_vision_lora=not args.no_vision_lora,
+        freeze_backbone=args.freeze_backbone,
         grad_checkpointing=not args.no_grad_checkpoint,
         prefetch_workers=args.prefetch_workers,
         local_files_only=args.local_files_only,

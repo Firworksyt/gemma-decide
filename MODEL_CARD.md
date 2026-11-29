@@ -17,10 +17,13 @@ pipeline_tag: image-text-to-text
 
 # Gemma Decide E2B v1 (Research Preview)
 
-**Gemma Decide E2B v1** is a multimodal **System 1 decision model** adapted from [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it) to answer multiple structured decision questions (`noul`, `choice`, `score`) over **text, JSON, or image** states in a **single non-autoregressive forward pass** with calibrated probabilities — compatible with the [Jev](https://systemonemodels.org) and [Laya](https://huggingface.co/convaiinnovations/laya) decision schema.
+**Gemma Decide E2B v1** is the lightweight edge/sidecar tier of the **Gemma Decide** multimodal **System 1 decision model** family, adapted from [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it) to answer multiple structured decision questions (`noul`, `choice`, `score`) over **text, JSON, or image** states in a **single non-autoregressive forward pass** with calibrated probabilities — compatible with the [Jev](https://systemonemodels.org) and [Laya](https://huggingface.co/convaiinnovations/laya) decision schema.
 
 - **Code, server, & training/eval repo:** [github.com/firworksyt/gemma-decide](https://github.com/firworksyt/gemma-decide)
-- **Weights:** [huggingface.co/Firworks/gemma-decide-e2b-v1](https://huggingface.co/Firworks/gemma-decide-e2b-v1)
+- **Gemma Decide v1 Family:**
+  - **[`Firworks/gemma-decide-e2b-v1`](https://huggingface.co/Firworks/gemma-decide-e2b-v1)** *(this model — `10.32 GB` `bf16`, lightweight edge / co-located sidecar)*
+  - **[`Firworks/gemma-decide-e4b-v1`](https://huggingface.co/Firworks/gemma-decide-e4b-v1)** *(`16.14 GB` `bf16`, single-24GB-GPU production workhorse)*
+  - **[`Firworks/gemma-decide-26b-a4b-v1`](https://huggingface.co/Firworks/gemma-decide-26b-a4b-v1)** *(`51.91 GB` `bf16`, 4B active MoE — multimodal & knowledge-heavy flagship)*
 
 > **License notice:** The `gemma-decide` codebase is licensed under **Apache-2.0**. These `v1` preview weights are released under **CC-BY-NC-4.0 (research / non-commercial)** because the v1 training mix includes public research/non-commercial and copyleft benchmark train splits (listed transparently below). The derived training dataset is not redistributed. A clean synthetic/permissive-only Apache-2.0 `v2` release is planned.
 
@@ -38,21 +41,38 @@ pipeline_tag: image-text-to-text
 
 ---
 
+## Gemma Decide v1 Family Comparison (`n <= 400` / 4,400 Questions)
+
+All models trained on the identical `20,997`-bundle training split (`LocalLLaMA/typed-decisions`, `Lin-Chen/MMStar`, and `TIGER-Lab/MMLU-Pro` **100% unseen**):
+
+| Benchmark *(Q's)* | **E2B v1** *(this model, 10.3 GB)* | **E4B v1** *(16.1 GB)* | **26B-A4B v1** *(51.9 GB, 4B active)* |
+| :--- | :---: | :---: | :---: |
+| **Held-out Val** *(1,000 bundles)* | `0.495` / `85.6%` | `0.432` / `87.4%` | **`0.332` / `90.1%`** |
+| **`typed_decisions`** *(2,000 unseen)* | `62.5%` *(ρ `0.810`)* | **`69.1%`** *(ECE **`0.100`**)* | **`69.1%`** *(ρ **`0.853`**)* |
+| **`sst2`** *(400, binary `noul`)* | `94.0%` *(ECE `0.030`)* | `96.3%` *(ECE `0.023`)* | **`97.0%`** *(ECE **`0.019`**)* |
+| **`sst5`** *(400, 5-pt `score`)* | `59.0%` *(ρ `0.863`)* | `62.5%` *(ECE **`0.045`**)* | **`65.3%`** *(ρ **`0.888`**)* |
+| **`mnli`** *(400, 3-way NLI)* | `86.0%` *(flip `2.5%`)* | `87.8%` *(flip **`0.0%`**)* | **`91.0%`** *(ECE **`0.028`**)* |
+| **`mmstar`** *(400, unseen vision)* | `48.3%` *(ECE `0.171`)* | `54.8%` *(ECE `0.153`)* | **`66.3%`** *(ECE **`0.118`**)* |
+| **`banking77`** *(400, 77-way)* | `82.0%` *(ECE **`0.031`**)* | `83.3%` *(ECE `0.050`)* | **`84.5%`** *(flip **`3.3%`**)* |
+| **`mmlu_pro`** *(400, 10-way 0-CoT)* | `37.0%` *(ECE `0.109`)* | `46.5%` *(ECE `0.112`)* | **`59.0%`** *(ECE **`0.057`**)* |
+
+---
+
 ## Architecture
 
 1. **Tree-Masked Causal Backbone (`google/gemma-4-E2B-it`):**
    - `state` (text/JSON/images) occupies positions `0 .. L_state - 1`.
    - Every question branch `Q_i` starts at logical position `L_state` and attends only to `state` + its own causal prefix (zero cross-question leakage, mathematically verified against sequential forward passes).
    - Preserves Gemma 4 E2B's **20/35 KV-shared layers** (`logits_to_keep = num_question_tokens` slices state tokens before layer 15), **4:1 sliding-512/global attention**, Per-Layer Embeddings (PLE), and native multimodal fusion.
-2. **2-Layer Bidirectional `DecisionHead` (~39M params):**
+2. **2-Layer Bidirectional `DecisionHead` (~39M params, `hidden_size=1536`, `ffn_dim=2048`):**
    - Each option line ends with Gemma 4's built-in `<mask>` token.
    - A lightweight 2-layer Pre-Norm bidirectional transformer runs over each question branch so all options attend to each other (handling `"Other / None of the above"` and reducing option-order bias) before a 2-layer MLP produces calibrated option logits.
 3. **Standalone Merged Checkpoint (`10.32 GB`, zero PEFT):**
-   - Trained with LoRA (`r=32, alpha=64`) on both `language_model` and `vision_tower` + unfrozen `embed_vision` projector + full `DecisionHead`, then folded into base weights via `merge_and_unload()`.
+   - Trained with LoRA (`r=32, alpha=64`) on both `language_model` and `vision_tower` + unfrozen `embed_vision` projector + full `DecisionHead` (`101.49M` trainable params), then folded into base weights via `merge_and_unload()`.
 
 ---
 
-## Benchmarks (`n <= 400` / 4,400 Questions, RTX 4090 `bf16` Merged + Compiled)
+## Detailed Benchmarks (`n <= 400` / 4,400 Questions, RTX 4090 `bf16` Merged + Compiled)
 
 `LocalLLaMA/typed-decisions`, multimodal `Lin-Chen/MMStar`, and `TIGER-Lab/MMLU-Pro` are **100% unseen during training** (zero leakage).
 
@@ -134,7 +154,7 @@ print(resp.model_dump_json(indent=2))
 
 ```bash
 uv run python scripts/serve.py \
-  --checkpoint checkpoints/gemma_decide_v1_merged \
+  --checkpoint Firworks/gemma-decide-e2b-v1 \
   --compile --warmup --host 127.0.0.1 --port 8080
 ```
 
@@ -142,6 +162,6 @@ uv run python scripts/serve.py \
 
 ## Limitations & Intended Use
 
-- **System 1, not System 2:** Designed for fast, calibrated routing, guardrails, moderation, intent classification, rubric grading, and visual triage — **not** multi-step math, code synthesis, or complex chain-of-thought reasoning (as reflected by `mmlu_pro` 37% zero-CoT). Pair with a confidence threshold (e.g., `confidence >= 0.80`) to escalate uncertain cases to a frontier LLM.
+- **System 1, not System 2:** Designed for fast, calibrated routing, guardrails, moderation, intent classification, rubric grading, and lightweight visual triage — **not** multi-step math, code synthesis, or complex chain-of-thought reasoning. Pair with a confidence threshold (e.g., `confidence >= 0.80`) to escalate uncertain cases to a frontier LLM, or step up to [`gemma-decide-e4b-v1`](https://huggingface.co/Firworks/gemma-decide-e4b-v1) / [`gemma-decide-26b-a4b-v1`](https://huggingface.co/Firworks/gemma-decide-26b-a4b-v1) for harder reasoning and vision workloads.
 - **Vision resolution:** Trained at Gemma 4 E2B's `280` soft-token budget (which fits inside E2B's 512-token local sliding window). Fine dense OCR or tiny chart text may still require higher-resolution System-2 VLMs.
 - **Non-commercial v1 weights:** Use for research, evaluation, and non-commercial prototypes; await a clean Apache-2.0 v2 checkpoint for commercial production deployments.

@@ -179,7 +179,13 @@ class GemmaDecideModel(nn.Module):
         self.sliding_window = int(text_cfg.sliding_window)
 
         if head_config is None:
-            head_config = DecisionHeadConfig(hidden_size=int(text_cfg.hidden_size))
+            hidden_size = int(text_cfg.hidden_size)
+            # Keep E2B (1536 -> 2048) exact while scaling FFN proportionally for 4B/26B/31B backbones.
+            ffn_dim = max(2048, ((int(hidden_size * 4 // 3) + 255) // 256) * 256)
+            num_heads = 8 if hidden_size % 8 == 0 else (16 if hidden_size % 16 == 0 else 4)
+            head_config = DecisionHeadConfig(
+                hidden_size=hidden_size, num_heads=num_heads, ffn_dim=ffn_dim
+            )
         self.decision_head = DecisionHead(head_config)
         self.decision_head.to(device=next(backbone.parameters()).device, dtype=next(backbone.parameters()).dtype)
         self.temperature_scaler = temperature_scaler or BucketTemperatureScaler()

@@ -44,6 +44,7 @@ class TrainConfig:
     rps_weight: float = 0.5
     train_vision_proj: bool = True
     train_vision_lora: bool = True
+    freeze_backbone: bool = False
     grad_checkpointing: bool = True
     shuffle_choice_options: bool = True
     cal_fraction: float = 0.06
@@ -57,9 +58,15 @@ class TrainConfig:
 
 
 def attach_lora_and_freeze(model: GemmaDecideModel, cfg: TrainConfig) -> None:
-    """Freeze base backbone & huge PLE table, attach LoRA to language (+ vision) layers."""
+    """Freeze base backbone & PLE table; attach LoRA unless `freeze_backbone=True`."""
     for p in model.backbone.parameters():
         p.requires_grad = False
+
+    if cfg.freeze_backbone:
+        model.backbone.eval()
+        for p in model.decision_head.parameters():
+            p.requires_grad = True
+        return
 
     # Target active Gemma 4 language layers (and optionally inner `.linear` inside vision ClippableLinear)
     lang_pattern = (
@@ -292,15 +299,20 @@ def train_gemma_decide(
     console.print(
         f"[cyan]Trainable params:[/cyan] backbone/LoRA+vis={n_bb/1e6:.2f}M, "
         f"decision_head={n_hd/1e6:.2f}M (total={(n_bb+n_hd)/1e6:.2f}M) | "
-        f"grad_ckpt={cfg.grad_checkpointing} | vision_lora={cfg.train_vision_lora}"
+        f"freeze_backbone={cfg.freeze_backbone} | grad_ckpt={cfg.grad_checkpointing} | "
+        f"vision_lora={cfg.train_vision_lora}"
     )
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": backbone_params, "lr": cfg.lora_lr, "weight_decay": cfg.weight_decay},
-            {"params": head_params, "lr": cfg.head_lr, "weight_decay": cfg.weight_decay},
-        ]
+    param_groups: list[dict[str, Any]] = []
+    if backbone_params:
+        param_groups.append(
+            {"params": backbone_params, "lr": cfg.lora_lr, "base_lr": cfg.lora_lr, "weight_decay": cfg.weight_decay}
+        )
+    param_groups.append(
+        {"params": head_params, "lr": cfg.head_lr, "base_lr": cfg.head_lr, "weight_decay": cfg.weight_decay}
     )
+    optimizer = torch.optim.AdamW(param_groups)
+    all_trainable_params = backbone_params + head_params
 
     steps_per_epoch = max(1, math.ceil(len(train_examples) / cfg.grad_accum))
     total_opt_steps = steps_per_epoch * cfg.epochs
@@ -316,6 +328,8 @@ def train_gemma_decide(
     epoch_history: list[dict[str, Any]] = []
 
     model.train()
+    if cfg.freeze_backbone:
+        model.backbone.eval()
     optimizer.zero_grad(set_to_none=True)
 
     for epoch in range(cfg.epochs):
@@ -338,8 +352,16 @@ def train_gemma_decide(
                 continue
 
             prep = prep.to(cfg.device)
-            # Disable KV-shared slicing during backward pass for full gradient compatibility
-            logits_list = model.forward_tree(prep, use_kv_shared_slicing=False)
+            if cfg.freeze_backbone:
+                # Zero backbone autograd graph + KV-shared slicing enabled -> inference-speed forward!
+                with torch.no_grad():
+                    branches = model.extract_question_hidden_states(
+                        prep, use_kv_shared_slicing=True
+                    )
+                logits_list = model.decision_head(branches, prep.option_mask_positions)
+            else:
+                # Disable KV-shared slicing during backward pass for full gradient compatibility
+                logits_list = model.forward_tree(prep, use_kv_shared_slicing=False)
 
             losses: list[torch.Tensor] = []
             for qid, qspec, lg in zip(prep.question_ids, prep.question_specs, logits_list):
@@ -363,10 +385,10 @@ def train_gemma_decide(
 
             if micro_step % cfg.grad_accum == 0:
                 scale = _cosine_lr_scale(global_opt_step, warmup_steps, total_opt_steps)
-                optimizer.param_groups[0]["lr"] = cfg.lora_lr * scale
-                optimizer.param_groups[1]["lr"] = cfg.head_lr * scale
+                for pg in optimizer.param_groups:
+                    pg["lr"] = pg["base_lr"] * scale
 
-                torch.nn.utils.clip_grad_norm_(backbone_params + head_params, cfg.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(all_trainable_params, cfg.max_grad_norm)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_opt_step += 1
@@ -377,14 +399,14 @@ def train_gemma_decide(
                     pbar.set_postfix(
                         step=global_opt_step,
                         loss=f"{avg_loss:.4f}",
-                        lr=f"{optimizer.param_groups[1]['lr']:.2e}",
+                        lr=f"{optimizer.param_groups[-1]['lr']:.2e}",
                     )
                     if global_opt_step > 1:
                         running_loss = 0.0
 
         # Flush tail gradients at end of epoch
         if micro_step % cfg.grad_accum != 0:
-            torch.nn.utils.clip_grad_norm_(backbone_params + head_params, cfg.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(all_trainable_params, cfg.max_grad_norm)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             global_opt_step += 1
@@ -393,6 +415,8 @@ def train_gemma_decide(
         val_loss, val_acc, temps = (0.0, 0.0, {})
         if cal_examples:
             val_loss, val_acc, temps = evaluate_and_calibrate_split(model, processor, cal_examples, cfg)
+            if cfg.freeze_backbone:
+                model.backbone.eval()
             console.print(
                 f"[bold green]Epoch {epoch + 1} val:[/bold green] "
                 f"loss={val_loss:.4f} | acc={val_acc * 100:.2f}% | temps={json.dumps({k: round(v, 3) for k, v in temps.items()})}"
